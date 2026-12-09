@@ -77,14 +77,22 @@ const norm = s => (s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u03
 
 /* ---------- Données (Tyradex, en français, mises en cache) ---------- */
 async function loadDex() {
-  try {
-    const r = await fetch("https://tyradex.vercel.app/api/v1/pokemon");
-    DEX = (await r.json()).filter(p => p.pokedex_id > 0);
-    localStorage.setItem("dex", JSON.stringify(DEX));
-  } catch (e) {
+  let err = "";
+  for (const host of ["https://tyradex.app", "https://tyradex.tech", "https://tyradex.vercel.app"]) {
+    try {
+      const r = await fetch(host + "/api/v1/pokemon");
+      if (!r.ok) throw new Error(host + " : HTTP " + r.status);
+      const j = await r.json();
+      if (!Array.isArray(j)) throw new Error(host + " : réponse inattendue");
+      DEX = j.filter(p => p.pokedex_id > 0 && p.name);
+      try { localStorage.setItem("dex", JSON.stringify(DEX)); } catch {}
+      break;
+    } catch (e) { err = String(e.message || e); }
+  }
+  if (!DEX.length) {
     try { DEX = JSON.parse(localStorage.getItem("dex") || "[]"); } catch { DEX = []; }
   }
-  if (!DEX.length) return msg("Impossible de charger le Pokédex. Vérifie ta connexion.");
+  if (!DEX.length) return msg("Impossible de charger le Pokédex (" + err + "). Réessaie dans un instant.");
   $("names").innerHTML = DEX.map(p => `<option value="${p.name.fr}">`).join("");
   msg("Prêt. Appuie sur Scanner.");
 }
