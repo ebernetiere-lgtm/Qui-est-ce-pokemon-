@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2f2d2c">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>PokéScan</title>
+<style>
+:root{--bg:#2f2d2c;--card:#3b3938;--ink:#f6f3ef;--mute:#b4aea8;--red:#e3322f;--line:#524f4d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 16px calc(24px + env(safe-area-inset-bottom));max-width:520px;margin-inline:auto}
+h1{font-size:1.5rem;margin:18px 0 4px;letter-spacing:-.01em}
+.sub{color:var(--mute);margin:0 0 20px}
+#scan{display:flex;align-items:center;justify-content:center;gap:12px;width:100%;min-height:72px;border:0;border-radius:36px;font:700 1.15rem system-ui;color:#fff;cursor:pointer;
+background:linear-gradient(var(--red) 0 46%,#1d1c1b 46% 54%,#f6f3ef 54%);text-shadow:0 1px 3px #0008}
+#scan span{background:#f6f3ef;color:#1d1c1b;border:5px solid #1d1c1b;border-radius:50%;width:34px;height:34px;display:grid;place-items:center;font-size:0;text-shadow:none}
+#scan:active{transform:scale(.98)}
+#scan:disabled{opacity:.6}
+#scan em{font-style:normal;color:#1d1c1b;text-shadow:none;position:absolute;opacity:0}
+.search{display:flex;gap:8px;margin:14px 0}
+.search input{flex:1;min-width:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:1rem}
+.search button,.cand button{padding:12px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:1rem;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:3px solid #ffd23f;outline-offset:2px}
+#msg{color:var(--mute);min-height:1.4em;margin:8px 0}
+progress{width:100%;height:8px;accent-color:var(--red);display:none}
+#preview{display:none;width:100%;max-height:220px;object-fit:contain;border-radius:14px;margin:8px 0;background:#0003}
+.cand{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.fiche{background:var(--card);border-radius:20px;padding:18px;margin-top:12px;display:none}
+.fiche img.art{width:150px;height:150px;object-fit:contain;display:block;margin:0 auto}
+.fiche h2{margin:4px 0 0;font-size:1.7rem;text-align:center}
+.num{color:var(--mute);text-align:center;margin:0 0 10px}
+.types{display:flex;gap:8px;justify-content:center;margin-bottom:14px}
+.types span{display:flex;align-items:center;gap:6px;background:#0004;padding:4px 12px 4px 6px;border-radius:20px;font-weight:600}
+.types img{width:20px;height:20px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0 0 14px}
+dt{color:var(--mute)}dd{margin:0;text-align:right}
+.stat{display:grid;grid-template-columns:96px 36px 1fr;align-items:center;gap:8px;margin:5px 0}
+.stat i{display:block;height:8px;border-radius:4px;background:var(--red)}
+.stat div{background:#0004;border-radius:4px}
+.stat b{text-align:right}
+@media (prefers-reduced-motion:no-preference){.fiche{animation:pop .25s ease-out}@keyframes pop{from{transform:scale(.96);opacity:0}}}
+</style>
+</head>
+<body>
+<h1>PokéScan</h1>
+<p class="sub">Photographie une carte, une peluche ou une image : je trouve le Pokémon.</p>
+
+<input id="file" type="file" accept="image/*" capture="environment" hidden>
+<button id="scan" type="button"><span>•</span>Scanner un Pokémon</button>
+<img id="preview" alt="Photo scannée">
+<progress id="bar" max="100" value="0"></progress>
+<p id="msg" role="status" aria-live="polite">Chargement du Pokédex…</p>
+<div class="cand" id="cand"></div>
+
+<form class="search" id="form">
+  <input id="q" list="names" placeholder="Ou tape un nom (ex : Salamèche)" autocomplete="off" aria-label="Nom du Pokémon">
+  <datalist id="names"></datalist>
+  <button>Chercher</button>
+</form>
+
+<section class="fiche" id="fiche" aria-live="polite"></section>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const TRANSF = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2";
+const CLIP = "Xenova/clip-vit-base-patch32";
+let DEX = [];           // liste des Pokémon
+let clip = null;        // modèle CLIP (chargé à la demande)
+
+const msg = t => $("msg").textContent = t;
+const bar = v => { const b = $("bar"); b.style.display = v == null ? "none" : "block"; if (v != null) b.value = v; };
+const norm = s => (s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+
+/* ---------- Données (Tyradex, en français, mises en cache) ---------- */
+async function loadDex() {
+  try {
+    const r = await fetch("https://tyradex.vercel.app/api/v1/pokemon");
+    DEX = (await r.json()).filter(p => p.pokedex_id > 0);
+    localStorage.setItem("dex", JSON.stringify(DEX));
+  } catch (e) {
+    try { DEX = JSON.parse(localStorage.getItem("dex") || "[]"); } catch { DEX = []; }
+  }
+  if (!DEX.length) return msg("Impossible de charger le Pokédex. Vérifie ta connexion.");
+  $("names").innerHTML = DEX.map(p => `<option value="${p.name.fr}">`).join("");
+  msg("Prêt. Appuie sur Scanner.");
+}
+
+/* ---------- Fiche ---------- */
+const STATS = [["hp", "PV"], ["atk", "Attaque"], ["def", "Défense"], ["spe_atk", "Att. spé."], ["spe_def", "Déf. spé."], ["vit", "Vitesse"]];
+function show(p) {
+  const s = p.stats || {};
+  $("cand").innerHTML = "";
+  $("fiche").style.display = "block";
+  $("fiche").innerHTML = `
+    <img class="art" src="${p.sprites?.regular || ""}" alt="${p.name.fr}">
+    <h2>${p.name.fr}</h2>
+    <p class="num">N° ${p.pokedex_id} · ${p.name.en} · ${p.name.jp || ""}</p>
+    <div class="types">${(p.types || []).map(t => `<span><img src="${t.image}" alt="">${t.name}</span>`).join("")}</div>
+    <dl>
+      <dt>Catégorie</dt><dd>${p.category || "?"}</dd>
+      <dt>Taille</dt><dd>${p.height || "?"}</dd>
+      <dt>Poids</dt><dd>${p.weight || "?"}</dd>
+      <dt>Génération</dt><dd>${p.generation || "?"}</dd>
+      <dt>Talents</dt><dd>${(p.talents || []).map(t => t.name).join(", ") || "?"}</dd>
+    </dl>
+    ${STATS.map(([k, l]) => `<div class="stat"><span>${l}</span><b>${s[k] ?? "?"}</b><div><i style="width:${Math.min(100, (s[k] || 0) / 2)}%"></i></div></div>`).join("")}`;
+  $("fiche").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function candidates(list) {
+  $("cand").innerHTML = "";
+  list.forEach(p => {
+    const b = document.createElement("button");
+    b.textContent = p.name.fr;
+    b.onclick = () => show(p);
+    $("cand").append(b);
+  });
+}
+
+/* ---------- Recherche manuelle ---------- */
+$("form").onsubmit = e => {
+  e.preventDefault();
+  const q = norm($("q").value);
+  if (!q) return;
+  const hit = DEX.find(p => norm(p.name.fr) === q || norm(p.name.en) === q) || DEX.find(p => norm(p.name.fr).startsWith(q));
+  hit ? show(hit) : msg("Aucun Pokémon trouvé avec ce nom.");
+};
+
+/* ---------- Étape 1 : lire le nom sur une carte (OCR) ---------- */
+function lev(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+async function ocr(url) {
+  msg("Lecture du texte (carte)…");
+  const { data } = await Tesseract.recognize(url, "fra", { logger: m => m.status === "recognizing text" && bar(m.progress * 100) });
+  bar(null);
+  const words = data.text.split(/\s+/).map(norm).filter(w => w.length >= 3);
+  let best = null, score = 0;
+  for (const p of DEX) for (const n of [norm(p.name.fr), norm(p.name.en)]) {
+    for (const w of words) {
+      const ok = w === n || (n.length >= 5 && w.length >= 5 && lev(w, n) <= 1);
+      if (ok && n.length > score) { best = p; score = n.length; }
+    }
+  }
+  return best;
+}
+
+/* ---------- Étape 2 : reconnaissance d'image (CLIP, gratuit, sur le téléphone) ---------- */
+async function loadClip() {
+  if (clip) return clip;
+  msg("Premier lancement : téléchargement du modèle (environ 100 Mo, une seule fois)…");
+  const T = await import(TRANSF);
+  const proc = await T.AutoProcessor.from_pretrained(CLIP);
+  const vis = await T.CLIPVisionModelWithProjection.from_pretrained(CLIP, { progress_callback: x => x.progress && bar(x.progress) });
+  const cache = await caches.open("emb-v1");
+  let emb;
+  const saved = await cache.match("emb");
+  if (saved) emb = new Float32Array(await saved.arrayBuffer());
+  if (!emb || emb.length !== DEX.length * 512) {
+    const tok = await T.AutoTokenizer.from_pretrained(CLIP);
+    const txt = await T.CLIPTextModelWithProjection.from_pretrained(CLIP);
+    emb = new Float32Array(DEX.length * 512);
+    for (let i = 0; i < DEX.length; i += 32) {
+      msg(`Préparation du Pokédex… ${Math.round(i / DEX.length * 100)} % (une seule fois)`);
+      bar(i / DEX.length * 100);
+      const batch = DEX.slice(i, i + 32).map(p => `a photo of ${p.name.en}, a pokemon`);
+      const { text_embeds } = await txt(tok(batch, { padding: true, truncation: true }));
+      emb.set(text_embeds.normalize(2, -1).data, i * 512);
+    }
+    await cache.put("emb", new Response(emb.buffer));
+  }
+  bar(null);
+  clip = { T, proc, vis, emb };
+  return clip;
+}
+async function classify(url) {
+  const c = await loadClip();
+  msg("Analyse de l'image…");
+  const img = await c.T.RawImage.fromURL(url);
+  const { image_embeds } = await c.vis(await c.proc(img));
+  const v = image_embeds.normalize(2, -1).data;
+  const scores = DEX.map((p, i) => {
+    let s = 0;
+    for (let k = 0; k < 512; k++) s += v[k] * c.emb[i * 512 + k];
+    return [p, s];
+  }).sort((a, b) => b[1] - a[1]);
+  return scores.slice(0, 4).map(x => x[0]);
+}
+
+/* ---------- Scan ---------- */
+$("scan").onclick = () => DEX.length ? $("file").click() : msg("Le Pokédex n'est pas encore chargé.");
+$("file").onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  $("preview").src = url; $("preview").style.display = "block";
+  $("fiche").style.display = "none"; $("cand").innerHTML = "";
+  $("scan").disabled = true;
+  try {
+    const card = await ocr(url);
+    if (card) { msg(`Trouvé : ${card.name.fr}`); show(card); return; }
+    const top = await classify(url);
+    show(top[0]);
+    msg(`C'est probablement ${top[0].name.fr}. Pas le bon ? Essaie :`);
+    candidates(top.slice(1));
+  } catch (err) {
+    console.error(err);
+    msg("Le scan a échoué. Vérifie ta connexion ou tape le nom ci-dessous.");
+  } finally { bar(null); $("scan").disabled = false; }
+};
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+loadDex();
+</script>
+</body>
+</html>
